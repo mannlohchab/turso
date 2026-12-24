@@ -2853,6 +2853,159 @@ expect {
     2
 }
 
+# As in SQLite, DROP COLUMN reads the NEW and OLD references of a TEMP trigger
+# on the table, with or without a database name in its ON clause.
+test alter-table-drop-column-temp-trigger-on-the-table-reads-the-new-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.b); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: new.b
+}
+
+test alter-table-drop-column-temp-trigger-on-main-table-reads-the-new-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON main.t BEGIN INSERT INTO log VALUES (new.b); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: new.b
+}
+
+# A TEMP table hides the table of main, so the TEMP trigger is on the TEMP
+# table, and the drop of the column of main does not stop at it.
+test alter-table-drop-column-of-main-ignores-temp-trigger-on-a-temp-table {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.b); END;
+    ALTER TABLE main.t DROP COLUMN b;
+    INSERT INTO main.t VALUES (7);
+    SELECT * FROM main.t;
+    SELECT count(*) FROM log;
+}
+expect {
+    7
+    0
+}
+
+# A TEMP trigger on `main.t` fires on the table of main, also when a TEMP
+# table `t` hides that table. So a rename or a drop of a column of main reads
+# the NEW references of the trigger with the columns of the table of main.
+test alter-table-temp-trigger-on-a-main-table-that-a-temp-table-hides {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(q);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON main.t BEGIN SELECT new.a; END;
+    ALTER TABLE main.t RENAME COLUMN a TO z;
+    ALTER TABLE main.t DROP COLUMN b;
+    INSERT INTO main.t VALUES (1);
+    SELECT * FROM main.t;
+}
+expect {
+    1
+}
+
+# As in SQLite, the check finds the table of a TEMP trigger by the name in its
+# ON clause when ALTER TABLE runs. A TEMP table made after the trigger hides
+# the table of main, so the check reads `new.a` with the TEMP table.
+test alter-table-drop-column-of-main-with-a-temp-table-made-after-a-temp-trigger {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN SELECT new.a; END;
+    CREATE TEMP TABLE t(a, c);
+    ALTER TABLE main.t DROP COLUMN a;
+    SELECT * FROM main.t;
+}
+expect {
+    2
+}
+
+test alter-table-drop-column-of-a-temp-table-made-after-a-temp-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN SELECT new.a; END;
+    CREATE TEMP TABLE t(a, c);
+    ALTER TABLE temp.t DROP COLUMN a;
+}
+expect error {
+    error in trigger g after drop column: no such column: new.a
+}
+
+# A TEMP trigger on a table of main names a column of the table only with NEW
+# or OLD, as in SQLite, so a bare name stops the drop.
+test alter-table-drop-column-temp-trigger-with-a-bare-column-name {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN SELECT a; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g: no such column: a
+}
+
+# The check reads the WHEN clause of a TEMP trigger on a table of main as the
+# other clauses of a trigger, as SQLite does. So a column of a view or of a
+# table-valued function there does not stop the drop.
+test alter-table-drop-column-temp-trigger-when-reads-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE VIEW v AS SELECT c FROM u;
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t WHEN (SELECT count(c) FROM v) >= 0 BEGIN INSERT INTO log VALUES (new.a); END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (5);
+    SELECT * FROM log;
+}
+expect {
+    5
+}
+
+test alter-table-drop-column-temp-trigger-when-reads-json-each {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t WHEN (SELECT value FROM json_each('[1]')) = 1 BEGIN INSERT INTO log VALUES (new.a); END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (6);
+    SELECT * FROM log;
+}
+expect {
+    6
+}
+
+# A name of the dropped column in a subquery of that WHEN clause stops the
+# drop, as in SQLite, also next to a column of a table-valued function.
+test alter-table-drop-column-temp-trigger-when-subquery-reads-the-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t WHEN (SELECT max(b) FROM t) > 0 BEGIN INSERT INTO log VALUES (1); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+test alter-table-drop-column-temp-trigger-when-reads-the-column-and-json-each {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t WHEN (SELECT value FROM json_each('[1]')) + (SELECT max(b) FROM t) > 0 BEGIN SELECT 1; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+# As in SQLite, the check does not take a name in double quotes that names no
+# column for a string, so that a name of the dropped column does not become
+# one.
+test alter-table-drop-column-temp-trigger-when-with-a-string-in-double-quotes {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t WHEN "str" = 'str' BEGIN SELECT 1; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g: no such column: "str"
+}
+
 test alter-rename-col-cross-table-qualified-ref {
     DROP TABLE IF EXISTS src;
     DROP TABLE IF EXISTS dst;

@@ -227,6 +227,10 @@ When more than one view reads the column, the error names the first of them in t
 
 A trigger can also read the column through a view, as `SELECT b FROM v` when `v` is `SELECT * FROM t`. The drop then fails, as in SQLite. A trigger that reads only other columns of a view does not stop the drop.
 
+As in SQLite, the triggers include each TEMP trigger on the table, with or without a database name in its ON clause, and their `NEW` and `OLD` references count.
+
+As in SQLite, ALTER TABLE finds the table of a TEMP trigger by the name in its ON clause when it runs. So a TEMP table that is made after the trigger hides a table of main with the same name.
+
 A `CHECK` or `REFERENCES` constraint in the definition of the dropped column is dropped with the column.
 
 ### Examples
