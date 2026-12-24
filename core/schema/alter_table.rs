@@ -1205,25 +1205,14 @@ pub(crate) fn rewrite_inline_col_fk_target_if_needed(
     changed
 }
 
-/// Rewrite table name references inside a trigger's body commands for ALTER TABLE RENAME.
-/// Updates tbl_name fields in INSERT/UPDATE/DELETE commands and table references
-/// in FROM clauses and qualified expressions throughout the trigger body.
-pub(crate) fn rewrite_trigger_cmd_table_refs(
-    rules: &dyn IdentRules,
-    cmd: &mut ast::TriggerCmd,
-    old_tbl: &str,
-    new_tbl: &str,
-) {
-    rewrite_trigger_cmd_in_scope(cmd, TableRenameScope::new(rules, old_tbl, new_tbl));
-}
-
 /// Renames the table `old_tbl` to `new_tbl` in the WHEN clause and the
-/// commands of a trigger. In a database with namespaces, `table_qualifiers`
-/// are the names of the table's namespace, and `unqualified_names_table`
-/// says whether the trigger is in that namespace. A name without a
-/// qualifier is the table only then, and a qualified name is the table only
-/// when its qualifier is one of `table_qualifiers`. Without namespaces,
-/// `table_qualifiers` is None, and each name of the table is renamed.
+/// commands of a trigger. A name without a qualifier is the table only when
+/// `unqualified_names_table`, and a qualified name is the table only when
+/// its qualifier is one of `table_qualifiers`, the names of the table's
+/// database or namespace, or for any qualifier when `table_qualifiers` is
+/// None. The table that a command changes, which has no qualifier, is the
+/// table only when `unqualified_targets_table`.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn rewrite_trigger_table_refs(
     rules: &dyn IdentRules,
     when_clause: Option<&mut ast::Expr>,
@@ -1231,15 +1220,14 @@ pub(crate) fn rewrite_trigger_table_refs(
     old_tbl: &str,
     new_tbl: &str,
     unqualified_names_table: bool,
+    unqualified_targets_table: bool,
     table_qualifiers: Option<&[String]>,
 ) {
-    let scope = match table_qualifiers {
-        Some(_) => TableRenameScope {
-            unqualified_names_table,
-            table_qualifiers,
-            ..TableRenameScope::new(rules, old_tbl, new_tbl)
-        },
-        None => TableRenameScope::new(rules, old_tbl, new_tbl),
+    let scope = TableRenameScope {
+        unqualified_names_table,
+        unqualified_targets_table,
+        table_qualifiers,
+        ..TableRenameScope::new(rules, old_tbl, new_tbl)
     };
     if let Some(when) = when_clause {
         rewrite_expr_table_refs(when, scope);
@@ -1247,6 +1235,27 @@ pub(crate) fn rewrite_trigger_table_refs(
     for cmd in commands {
         rewrite_trigger_cmd_in_scope(cmd, scope);
     }
+}
+
+/// Whether `on_table`, the table of the ON clause of a trigger, names the
+/// table `old_tbl` that RENAME TO renames. A name without a qualifier names
+/// it when `unqualified_names_table`. A qualified name names it when its
+/// qualifier is one of `table_qualifiers`, or for any qualifier when
+/// `table_qualifiers` is None. The rewrite of the stored row and the change
+/// of the schema in memory use this one rule.
+pub(crate) fn on_clause_names_renamed_table(
+    rules: &dyn IdentRules,
+    on_table: &ast::QualifiedName,
+    old_tbl: &str,
+    unqualified_names_table: bool,
+    table_qualifiers: Option<&[String]>,
+) -> bool {
+    TableRenameScope {
+        unqualified_names_table,
+        table_qualifiers,
+        ..TableRenameScope::new(rules, old_tbl, old_tbl)
+    }
+    .renames_table(on_table)
 }
 
 fn rewrite_trigger_cmd_in_scope(cmd: &mut ast::TriggerCmd, scope: TableRenameScope) {
@@ -1865,33 +1874,25 @@ pub(crate) fn rename_order_by_name(term: &mut ast::Expr, new_name: ast::Name) {
     }
 }
 
-pub fn rewrite_select_table_refs(
-    rules: &dyn IdentRules,
-    select: &mut ast::Select,
-    old_tbl: &str,
-    new_tbl: &str,
-) {
-    rewrite_select_in_scope(select, TableRenameScope::new(rules, old_tbl, new_tbl));
-}
-
 /// Renames the table `old_tbl` of a namespace to `new_tbl` in `select`, the
 /// body of a view. A name written without a qualifier is the table only when
 /// `unqualified_names_table`, that is, when the view is in the table's
 /// namespace; a qualified name is the table only when its qualifier is one
-/// of `table_qualifiers`, the names of the table's namespace.
+/// of `table_qualifiers`, the names of the table's database or namespace,
+/// or for any qualifier when `table_qualifiers` is None.
 pub(crate) fn rewrite_select_namespace_table_refs(
     rules: &dyn IdentRules,
     select: &mut ast::Select,
     old_tbl: &str,
     new_tbl: &str,
     unqualified_names_table: bool,
-    table_qualifiers: &[String],
+    table_qualifiers: Option<&[String]>,
 ) {
     rewrite_select_in_scope(
         select,
         TableRenameScope {
             unqualified_names_table,
-            table_qualifiers: Some(table_qualifiers),
+            table_qualifiers,
             ..TableRenameScope::new(rules, old_tbl, new_tbl)
         },
     );
@@ -1925,6 +1926,11 @@ struct TableRenameScope<'a> {
     qualifier_is_table: bool,
     /// Whether a name written without a qualifier can be the table.
     unqualified_names_table: bool,
+    /// Whether the table that a trigger command changes, which has no
+    /// qualifier, can be the table. SQLite renames it by its name in a TEMP
+    /// trigger, also when the search of a name without a qualifier finds a
+    /// table of another database first.
+    unqualified_targets_table: bool,
     /// The qualifiers that name the table's namespace; None takes any.
     table_qualifiers: Option<&'a [String]>,
     /// When set, a reference to the table keeps its name and gets this
@@ -1941,6 +1947,7 @@ impl<'a> TableRenameScope<'a> {
             table_is_visible: true,
             qualifier_is_table: true,
             unqualified_names_table: true,
+            unqualified_targets_table: true,
             table_qualifiers: None,
             new_qualifier: None,
         }
@@ -1994,7 +2001,7 @@ impl<'a> TableRenameScope<'a> {
     /// Renames `target`, the table that a trigger command changes, when it
     /// is the table. It has no qualifier.
     fn rename_command_target(&self, target: &mut ast::Name) {
-        if self.unqualified_names_table && self.is_old_name(target) {
+        if self.unqualified_targets_table && self.is_old_name(target) {
             *target = self.new_name();
         }
     }
@@ -2044,13 +2051,22 @@ impl<'a> TableRenameScope<'a> {
     }
 
     /// Renames `tbl` in the column reference `[schema.]tbl.col` when it names
-    /// the renamed table, as SQLite does. A scope without a list of
-    /// qualifiers takes any schema name: SQLite binds a CHECK or an index
-    /// WHERE to its own table whatever the schema name is.
+    /// the renamed table, as SQLite does. With a list of qualifiers, the
+    /// schema name of `schema.tbl.col` decides which table it names, also
+    /// when the FROM clause first names a table of another database with the
+    /// same name, as `main.t` in `FROM main.t JOIN temp.t`. A scope without a
+    /// list of qualifiers takes any schema name: SQLite binds a CHECK or an
+    /// index WHERE to its own table whatever the schema name is.
     fn rename_column_table(&self, schema: Option<&ast::Name>, tbl: &mut ast::Name) {
-        if self.renames_qualifier(tbl)
-            && schema.is_none_or(|schema| self.qualifier_names_table_namespace(schema))
-        {
+        let names_table = match (schema, self.table_qualifiers) {
+            (Some(schema), Some(_)) => {
+                self.new_qualifier.is_none()
+                    && self.is_old_name(tbl)
+                    && self.qualifier_names_table_namespace(schema)
+            }
+            _ => self.renames_qualifier(tbl),
+        };
+        if names_table {
             *tbl = self.new_name();
         }
     }
