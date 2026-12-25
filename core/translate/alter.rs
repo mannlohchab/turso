@@ -3139,6 +3139,25 @@ fn rewrite_trigger_sql_for_table_rename(
         Some(&table_qualifiers),
     );
 
+    // A command keeps a name of the table in its own expressions when the
+    // search of a name without a database name finds another table, as
+    // `t.b` in `UPDATE t SET b = 1 WHERE t.b = 1` beside a TEMP table `t`.
+    // Its table gets the new name, so the name then names no table of the
+    // command, and SQLite refuses the rename.
+    if !unqualified_names_table {
+        if let Some(column) = column_of_old_name_of_changed_table(
+            dialect.ident_rules(),
+            &commands,
+            old_table_name,
+            new_table_name,
+        )? {
+            return Err(LimboError::UndefinedColumn(format!(
+                "error in trigger {} after rename: no such column: {column}",
+                trigger_name.name.as_str()
+            )));
+        }
+    }
+
     let new_sql = ast::Stmt::CreateTrigger {
         temporary,
         if_not_exists,
@@ -3152,6 +3171,248 @@ fn rewrite_trigger_sql_for_table_rename(
     }
     .to_string();
     Ok((new_sql, on_the_table))
+}
+
+/// The first column name with the table name `old_table_name`, as `t.b` or
+/// `temp.t.b`, in the expressions of a command of `commands` that changes the
+/// table that RENAME TO gave the name `new_table_name`: the SET and the WHERE
+/// of an UPDATE, the WHERE of a DELETE, and the DO UPDATE of an upsert, also
+/// in their subqueries. As SQLite's lookupName finds it, such a name names
+/// the table of the command, unless a FROM item of the UPDATE, or of a
+/// subquery around the name, has the old name.
+fn column_of_old_name_of_changed_table(
+    rules: &dyn IdentRules,
+    commands: &[ast::TriggerCmd],
+    old_table_name: &str,
+    new_table_name: &str,
+) -> Result<Option<String>> {
+    let changes_table =
+        |name: &ast::Name| crate::schema::ident::same(rules, name.as_str(), new_table_name);
+    let has_old_name =
+        |name: &ast::Name| crate::schema::ident::same(rules, name.as_str(), old_table_name);
+    for command in commands {
+        let exprs: Vec<&ast::Expr> = match command {
+            ast::TriggerCmd::Update {
+                tbl_name,
+                sets,
+                from,
+                where_clause,
+                ..
+            } if changes_table(tbl_name)
+                && !from
+                    .as_ref()
+                    .is_some_and(|from| from_has_qualifier(from, &has_old_name)) =>
+            {
+                sets.iter()
+                    .map(|set| set.expr.as_ref())
+                    .chain(where_clause.as_deref())
+                    .collect()
+            }
+            ast::TriggerCmd::Delete {
+                tbl_name,
+                where_clause,
+            } if changes_table(tbl_name) => where_clause.as_deref().into_iter().collect(),
+            ast::TriggerCmd::Insert {
+                tbl_name,
+                upsert: Some(upsert),
+                ..
+            } if changes_table(tbl_name) => {
+                std::iter::successors(Some(upsert.as_ref()), |upsert| upsert.next.as_deref())
+                    .flat_map(|upsert| match &upsert.do_clause {
+                        ast::UpsertDo::Set { sets, where_clause } => sets
+                            .iter()
+                            .map(|set| set.expr.as_ref())
+                            .chain(where_clause.as_deref())
+                            .collect(),
+                        ast::UpsertDo::Nothing => Vec::new(),
+                    })
+                    .collect()
+            }
+            _ => continue,
+        };
+        for expr in exprs {
+            if let Some(column) = column_with_table_name(expr, &has_old_name)? {
+                return Ok(Some(column));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The first column name `t.c` or `db.t.c` of `expr`, also in its
+/// subqueries, whose table name `t` `has_table_name` accepts, and that no
+/// FROM item of a subquery around it has.
+fn column_with_table_name(
+    expr: &ast::Expr,
+    has_table_name: &dyn Fn(&ast::Name) -> bool,
+) -> Result<Option<String>> {
+    let mut found = None;
+    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+        match e {
+            _ if found.is_some() => Ok(WalkControl::SkipChildren),
+            ast::Expr::Subquery(select) | ast::Expr::Exists(select) => {
+                found = select_column_with_table_name(select, has_table_name)?;
+                Ok(WalkControl::SkipChildren)
+            }
+            ast::Expr::InSelect {
+                lhs,
+                not: _not,
+                rhs,
+            } => {
+                found = column_with_table_name(lhs, has_table_name)?;
+                if found.is_none() {
+                    found = select_column_with_table_name(rhs, has_table_name)?;
+                }
+                Ok(WalkControl::SkipChildren)
+            }
+            ast::Expr::Qualified(table, column) if has_table_name(table) => {
+                found = Some(format!("{}.{}", table.as_str(), column.as_str()));
+                Ok(WalkControl::SkipChildren)
+            }
+            ast::Expr::DoublyQualified(database, table, column) if has_table_name(table) => {
+                found = Some(format!(
+                    "{}.{}.{}",
+                    database.as_str(),
+                    table.as_str(),
+                    column.as_str()
+                ));
+                Ok(WalkControl::SkipChildren)
+            }
+            _ => Ok(WalkControl::Continue),
+        }
+    })?;
+    Ok(found)
+}
+
+/// [column_with_table_name] in the subquery `select`. A SELECT with a FROM
+/// item that `has_table_name` accepts hides the table of the command in its
+/// expressions and their subqueries. A subquery in its FROM clause does not
+/// read its FROM items, as in SQLite.
+fn select_column_with_table_name(
+    select: &ast::Select,
+    has_table_name: &dyn Fn(&ast::Name) -> bool,
+) -> Result<Option<String>> {
+    for cte in select.with.iter().flat_map(|with| &with.ctes) {
+        if let Some(found) = select_column_with_table_name(&cte.select, has_table_name)? {
+            return Ok(Some(found));
+        }
+    }
+    let one_selects = std::iter::once(&select.body.select).chain(
+        select
+            .body
+            .compounds
+            .iter()
+            .map(|compound| &compound.select),
+    );
+    let mut exprs: Vec<&ast::Expr> = Vec::new();
+    for one_select in one_selects {
+        match one_select {
+            ast::OneSelect::Values(rows) => exprs.extend(rows.iter().flatten().map(|e| e.as_ref())),
+            ast::OneSelect::Select {
+                columns,
+                from,
+                where_clause,
+                group_by,
+                window_clause,
+                ..
+            } => {
+                if let Some(from) = from {
+                    if let Some(found) = from_column_with_table_name(from, has_table_name)? {
+                        return Ok(Some(found));
+                    }
+                    if from_has_qualifier(from, has_table_name) {
+                        continue;
+                    }
+                    exprs.extend(from.joins.iter().filter_map(|join| match &join.constraint {
+                        Some(ast::JoinConstraint::On(on)) => Some(on.as_ref()),
+                        _ => None,
+                    }));
+                }
+                exprs.extend(columns.iter().filter_map(|column| match column {
+                    ast::ResultColumn::Expr(expr, _) => Some(expr.as_ref()),
+                    ast::ResultColumn::Star | ast::ResultColumn::TableStar(_) => None,
+                }));
+                exprs.extend(where_clause.as_deref());
+                if let Some(group_by) = group_by {
+                    exprs.extend(group_by.exprs.iter().map(|e| e.as_ref()));
+                    exprs.extend(group_by.having.as_deref());
+                }
+                for window in window_clause {
+                    exprs.extend(window.window.partition_by.iter().map(|e| e.as_ref()));
+                    exprs.extend(window.window.order_by.iter().map(|term| term.expr.as_ref()));
+                }
+            }
+        }
+    }
+    // ORDER BY and LIMIT read the FROM items of the first SELECT.
+    let first_hides = matches!(
+        &select.body.select,
+        ast::OneSelect::Select { from: Some(from), .. } if from_has_qualifier(from, has_table_name)
+    );
+    if !first_hides {
+        exprs.extend(select.order_by.iter().map(|term| term.expr.as_ref()));
+        if let Some(limit) = &select.limit {
+            exprs.push(&limit.expr);
+            exprs.extend(limit.offset.as_deref());
+        }
+    }
+    for expr in exprs {
+        if let Some(found) = column_with_table_name(expr, has_table_name)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// [column_with_table_name] in the subqueries and the arguments of the
+/// table-valued functions of `from`, which read the SELECTs around the
+/// SELECT of `from`.
+fn from_column_with_table_name(
+    from: &ast::FromClause,
+    has_table_name: &dyn Fn(&ast::Name) -> bool,
+) -> Result<Option<String>> {
+    for item in from_items(from) {
+        let found = match item {
+            ast::SelectTable::Select { select, .. } => {
+                select_column_with_table_name(select, has_table_name)?
+            }
+            ast::SelectTable::TableCall(_, args, _, _) => {
+                let mut found = None;
+                for arg in args {
+                    found = column_with_table_name(arg, has_table_name)?;
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                found
+            }
+            ast::SelectTable::Sub(group, _) => from_column_with_table_name(group, has_table_name)?,
+            ast::SelectTable::Table(..) => None,
+        };
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a FROM item of `from`, of any kind, has a name that `has_name`
+/// accepts: its alias, else the name of its table. The items of a group in
+/// parentheses without an alias keep their own names.
+fn from_has_qualifier(from: &ast::FromClause, has_name: &dyn Fn(&ast::Name) -> bool) -> bool {
+    from_items(from).any(|item| match item {
+        ast::SelectTable::Table(name, alias, _)
+        | ast::SelectTable::TableCall(name, _, alias, _) => {
+            has_name(alias.as_ref().map_or(&name.name, |alias| alias.name()))
+        }
+        ast::SelectTable::Select { alias, .. } => {
+            alias.as_ref().is_some_and(|alias| has_name(alias.name()))
+        }
+        ast::SelectTable::Sub(group, alias) => match alias {
+            Some(alias) => has_name(alias.name()),
+            None => from_has_qualifier(group, has_name),
+        },
+    })
 }
 
 /// Check if a trigger contains qualified references to a specific column in its owning table.
